@@ -110,8 +110,11 @@ class FeatureCache:
             self.model = model
         self.tokenizer = tokenizer
 
+        print(f"DEBUG: Model type: {type(self.model)}")
+        print(f"DEBUG: Requesting submodules: {list(submodule_dict.keys())}")
+
         self.name_to_module = {
-            name: self.model.get_submodule(name) for name in submodule_dict.keys()
+            name: self.model.get_submodule(name.replace("model.", "")) for name in submodule_dict.keys()
         }
         self.module_to_name = {v: k for k, v in self.name_to_module.items()}
 
@@ -321,12 +324,16 @@ class FeatureImageCache(FeatureCache):
         processor: LlavaNextProcessor = LlavaNextProcessor.from_pretrained(
             "llava-hf/llama3-llava-next-8b-hf"
         ),
+        text_prompt: str = None,
     ):
         super().__init__(
             model, tokenizer, submodule_dict, batch_size, shard_size, filters
         )
         self.processor = processor
         self.prompt = "<image>"
+        self.text_prompt = text_prompt
+        if text_prompt is not None:
+            self.prompt += text_prompt
 
     def run(self, n_tokens: int, tokens: Dataset):
         def collate_fn(instances: Sequence[Tuple]) -> Dict[str, torch.Tensor]:
@@ -400,21 +407,40 @@ class FeatureImageCache(FeatureCache):
                     # latents should be (bs, seq, num_latents)
                     # Only select the top_k features and masked out the others
                     for module_path, latents in buffer.items():
-                        # We don't include the text
-                        # So the llama tokenizer will add a bos token,
-                        # I hardcode to remove it here,
-                        # possibly later should some better way to remove this text
-                        latents = self.submodule_dict[module_path].pre_acts(
-                            latents[:, 1:, :]
-                        )
-                        topk = torch.topk(
-                            latents, k=self.submodule_dict[module_path].cfg.k, dim=-1
-                        )
-                        # make all other values 0
-                        result = torch.zeros_like(latents)
-                        # results (bs, seq, num_latents)
-                        result.scatter_(-1, topk.indices, topk.values)
-                        self.cache.add(result, batch_number, module_path)
+                        if self.text_prompt is None:
+                            # We don't include the text
+                            # So the llama tokenizer will add a bos token,
+                            # I hardcode to remove it here,
+                            # possibly later should some better way to remove this text
+                            latents = self.submodule_dict[module_path].pre_acts(
+                                latents[:, 1:, :]
+                            )
+                            topk = torch.topk(
+                                latents, k=self.submodule_dict[module_path].cfg.k, dim=-1
+                            )
+                            # make all other values 0
+                            result = torch.zeros_like(latents)
+                            # results (bs, seq, num_latents)
+                            result.scatter_(-1, topk.indices, topk.values)
+                            self.cache.add(result, batch_number, module_path)
+                        else:
+                            # 直接取最后一个 token，同时保持 3D 维度以兼容后续计算
+                            # Slice [:, -1:, :] 结果 shape: (1, 1, hidden_dim)
+                            last_token_latent = latents[:, -1:, :]
+
+                            # 计算 SAE
+                            # 输出 shape: (1, 1, num_latents)
+                            sae_out = self.submodule_dict[module_path].pre_acts(last_token_latent)
+                            
+                            topk = torch.topk(
+                                sae_out, k=self.submodule_dict[module_path].cfg.k, dim=-1
+                            )
+                            
+                            # 构造稀疏结果
+                            result = torch.zeros_like(sae_out)
+                            result.scatter_(-1, topk.indices, topk.values)
+                            
+                            self.cache.add(result, batch_number, module_path)
 
                     del buffer
                     torch.cuda.empty_cache()

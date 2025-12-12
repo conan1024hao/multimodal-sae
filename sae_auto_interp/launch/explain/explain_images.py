@@ -70,8 +70,8 @@ def main(args: Union[FeatureConfig, ExperimentConfig]):
     logger.info("Setup server")
 
     client = SRT(
-        model="lmms-lab/llava-onevision-qwen2-72b-ov",
-        tp=8,
+        model="Qwen/Qwen2.5-VL-32B-Instruct",
+        tp=1,
         base_url="http://localhost:12345",
     )
 

@@ -84,6 +84,7 @@ def main(cfg: CacheConfig):
         shard_size=sum(all_shards_len[:rank]) if ddp else 0,
         processor=processor,
         filters=filters,
+        text_prompt=cfg.text_prompt,
     )
     if ddp:
         dist.barrier()

@@ -43,10 +43,11 @@ def parse_argument():
         "--clamp-value", "-k", type=float, default=10, help="The clamping value"
     )
     parser.add_argument(
-        "--feature_idx",
+        "--feature-idx",
         "-f",
         type=int,
-        help="The idx of the feature that you want to clamp",
+        nargs="+",
+        help="The idx(es) of the feature(s) that you want to clamp",
     )
     parser.add_argument(
         "--pure-text",
@@ -57,21 +58,41 @@ def parse_argument():
 
 
 def clamp_features_max(
-    sae: Sae, feature: int, hooked_module: torch.nn.Module, k: float = 10
+    sae: Sae, features: list[int], hooked_module: torch.nn.Module, k: float = 10
 ):
+    print("Steering feature", features, "with clamp value", k)
+    
     def hook(module: torch.nn.Module, _, outputs):
         # Maybe unpack tuple outputs
         if isinstance(outputs, tuple):
             unpack_outputs = list(outputs)
         else:
             unpack_outputs = list(outputs)
-        latents = sae.pre_acts(unpack_outputs[0])
-        # Only clamp the feature for the first forward
-        if latents.shape[1] != 1:
-            latents[:, :, feature] = k
+        hidden_states = unpack_outputs[0]
+        latents = sae.pre_acts(hidden_states)
+        # Logic: "Only clamp the feature for the first forward (Prefill)"
+        # We check hidden_states.shape[1] because latents might be flattened
+        seq_len = hidden_states.shape[1]
+        if seq_len > 1:
+            for feature in features:
+                if latents.dim() == 2:
+                    # Case: Flattened [Batch*Seq, Features]
+                    latents[:, feature] = k
+                elif latents.dim() == 3:
+                    # Case: Preserved [Batch, Seq, Features]
+                    latents[:, :, feature] = k
         top_acts, top_indices = sae.select_topk(latents)
-        sae_out = sae.decode(top_acts[0], top_indices[0]).unsqueeze(0).to(torch.float16)
-        unpack_outputs[0] = sae_out
+        sae_out = sae.decode(top_acts, top_indices)
+        # Reshape back to [Batch, Seq, Hidden]
+        if sae_out.shape != hidden_states.shape:
+            try:
+                sae_out = sae_out.view(hidden_states.shape)
+            except RuntimeError as e:
+                print(f"DEBUG: Shape Mismatch! Original: {hidden_states.shape}, SAE Output: {sae_out.shape}")
+                raise e
+        if sae_out.dim() == 2:
+             sae_out = sae_out.unsqueeze(0) # [Seq, Hidden] -> [1, Seq, Hidden]
+        unpack_outputs[0] = sae_out.to(hidden_states.dtype)
         if isinstance(outputs, tuple):
             outputs = tuple(unpack_outputs)
         else:
@@ -85,7 +106,7 @@ def clamp_features_max(
 
 if __name__ == "__main__":
     args = parse_argument()
-    feature_idx: int = args.feature_idx
+    feature_idxs: list[int] = args.feature_idx
     sae = load_single_sae(args.sae_path, args.module_name)
     model, processor = maybe_load_llava_model(
         args.model, rank=0, dtype=torch.float16, hf_token=None
@@ -94,7 +115,7 @@ if __name__ == "__main__":
 
     image = Image.open(args.image_path) if args.image_path is not None else None
     text: str = args.text
-    hooked_module = model.language_model.get_submodule(args.module_name)
+    hooked_module = model.language_model.get_submodule(args.module_name.replace("model.", ""))
 
     if not args.pure_text:
         conversation = [
@@ -129,8 +150,7 @@ if __name__ == "__main__":
     print(processor.batch_decode(cont, skip_special_tokens=True)[0])
 
     print(" ===========  Steering ===========")
-
-    handles = clamp_features_max(sae, feature_idx, hooked_module, k=args.clamp_value)
+    handles = clamp_features_max(sae, feature_idxs, hooked_module, k=args.clamp_value)
     with torch.no_grad():
         output = model.generate(**inputs, max_new_tokens=512)
     cont = output[:, inputs["input_ids"].shape[-1] :]

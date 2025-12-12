@@ -115,6 +115,9 @@ class CacheConfig(Serializable):
 
     filters_path: str = None
     """The json file for filtering the features and sae should be in a json file"""
+    
+    text_prompt: str = None
+    """Optional text prompt to append after the image in the input."""
 
 
 @dataclass
