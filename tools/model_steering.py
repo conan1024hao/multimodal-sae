@@ -6,6 +6,8 @@ from PIL import Image
 from transformers import AutoTokenizer
 
 from sae_auto_interp.sae import Sae
+import os
+import csv
 from sae_auto_interp.utils import (
     get_llava_image_pos,
     load_single_sae,
@@ -81,6 +83,19 @@ def clamp_features_max(
                 elif latents.dim() == 3:
                     # Case: Preserved [Batch, Seq, Features]
                     latents[:, :, feature] = k
+        # Get top 5 activated features for the last token
+        if seq_len > 1:
+            last_token_latents = latents[:, -1, :] if latents.dim() == 3 else latents[-1, :]
+        else:
+            last_token_latents = latents[0, :] if latents.dim() == 2 else latents[0, 0, :]
+        top_values, top_indices = torch.topk(last_token_latents.abs(), k=256)
+        if not os.path.exists("activations.csv"):
+            with open("activations.csv", "w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["feature_idx", "activation_value"])
+                for idx, val in zip(top_indices.tolist(), top_values.tolist()):
+                    writer.writerow([idx, val])
+
         top_acts, top_indices = sae.select_topk(latents)
         sae_out = sae.decode(top_acts, top_indices)
         # Reshape back to [Batch, Seq, Hidden]
